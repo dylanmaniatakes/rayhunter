@@ -271,10 +271,70 @@ const FB_BYTES: usize = (WIDTH * HEIGHT * 2) as usize;
 /// Pixel diff above which the frame on screen is not ours (the stock UI's
 /// status bar alone is ~540 pixels; a stock menu/dialog is thousands).
 const FOREIGN_PIXEL_THRESHOLD: usize = 1200;
-/// How long the stock UI must leave the screen unchanged before we take it back.
-const VENDOR_QUIET: Duration = Duration::from_millis(2500);
 /// Poll interval while the stock UI owns the screen.
 const VENDOR_POLL: Duration = Duration::from_millis(250);
+
+/// 16x16 luminance grid of the stock Orbic idle page ("NO SIM CARD /
+/// Retrieving data usage info"). The page keeps spinning after the menu is
+/// closed, so "the stock UI went quiet" never happens; instead we recognise
+/// this page and take the screen back. Captured from an RC400L.
+const STOCK_HOME_SIG: [u8; 256] = [
+    0, 0, 29, 0, 0, 0, 0, 33, 28, 0, 0, 0, 0, 31, 31, 15, 22, 96, 126, 0, 0, 0, 12, 124, 177, 34,
+    0, 0, 67, 31, 0, 31, 66, 91, 89, 42, 42, 42, 42, 59, 126, 51, 42, 42, 42, 81, 74, 61, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    80, 80, 45, 69, 64, 101, 41, 42, 83, 71, 79, 51, 0, 0, 0, 0, 32, 38, 21, 31, 31, 22, 11, 36,
+    28, 26, 39, 28, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 55, 69, 26, 85, 75, 41, 62, 52, 53, 47, 25, 60, 49, 58, 24, 0, 55,
+    32, 50, 19, 26, 18, 24, 21, 17, 30, 25, 27, 27, 29, 12, 0, 27, 50, 2, 48, 57, 70, 64, 29, 62,
+    73, 53, 0, 0, 0, 0, 0, 0, 0, 0, 16, 18, 23, 30, 12, 8, 8, 14, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0,
+];
+/// Maximum mean luminance difference (0..255) for a frame to count as the
+/// stock idle page. The spinner moves it 0-2; any stock menu screen is >15.
+const STOCK_HOME_MAX_ERROR: u32 = 8;
+
+/// 16x16 average-luminance signature of a raw RGB565 frame.
+pub fn frame_signature(frame: &[u8]) -> Option<[u8; 256]> {
+    if frame.len() != FB_BYTES {
+        return None;
+    }
+    const CELLS: u32 = 16;
+    const CELL_W: u32 = WIDTH / CELLS;
+    const CELL_H: u32 = HEIGHT / CELLS;
+    let mut sig = [0u8; 256];
+    for cy in 0..CELLS {
+        for cx in 0..CELLS {
+            let mut sum = 0u32;
+            for y in cy * CELL_H..(cy + 1) * CELL_H {
+                for x in cx * CELL_W..(cx + 1) * CELL_W {
+                    let i = ((y * WIDTH + x) * 2) as usize;
+                    let v = u16::from_le_bytes([frame[i], frame[i + 1]]);
+                    let r = ((v >> 11) & 0x1f) as u32 * 255 / 31;
+                    let g = ((v >> 5) & 0x3f) as u32 * 255 / 63;
+                    let b = (v & 0x1f) as u32 * 255 / 31;
+                    sum += (r * 299 + g * 587 + b * 114) / 1000;
+                }
+            }
+            sig[(cy * CELLS + cx) as usize] = (sum / (CELL_W * CELL_H)) as u8;
+        }
+    }
+    Some(sig)
+}
+
+/// Mean absolute difference (0..255) between two signatures.
+pub fn sig_error(a: &[u8; 256], b: &[u8; 256]) -> u32 {
+    a.iter()
+        .zip(b.iter())
+        .map(|(x, y)| x.abs_diff(*y) as u32)
+        .sum::<u32>()
+        / 256
+}
+
+/// True when every pixel is the same colour (screen off / cleared).
+fn is_uniform(frame: &[u8]) -> bool {
+    frame.chunks_exact(2).all(|p| p == &frame[0..2])
+}
 
 /// Pack pixels the same way `display::orbic::Framebuffer` writes them, so we
 /// can compare what we painted against what is on the screen.
@@ -337,8 +397,6 @@ pub fn update_ui(
         let mut tick: u32 = 0;
         // RGB565 of the last frame we painted, to spot the stock UI drawing over us.
         let mut expected: Option<Vec<u8>> = None;
-        let mut vendor_sample: Option<Vec<u8>> = None;
-        let mut vendor_last_change: Option<Instant> = None;
 
         loop {
             if shutdown_token.is_cancelled() {
@@ -388,22 +446,17 @@ pub fn update_ui(
                     && pixel_diff(&current, exp) > FOREIGN_PIXEL_THRESHOLD
             });
             if foreign {
-                // While the stock menu/dialog is animating it keeps repainting;
-                // silence for VENDOR_QUIET means the user is done with it.
-                if vendor_sample.as_deref() != Some(current.as_slice()) {
-                    vendor_sample = Some(current);
-                    vendor_last_change = Some(Instant::now());
-                }
-                if vendor_last_change.map(|t| t.elapsed()).unwrap_or_default() < VENDOR_QUIET {
+                // The stock Qt UI drew over us. Leave menu/dialog pages alone,
+                // but paint over its idle page (and a blank screen): the idle
+                // page spins forever after the menu is closed, so waiting for
+                // it to go quiet would keep Rayhunter off the screen.
+                let stock_idle = frame_signature(&current)
+                    .map(|sig| sig_error(&sig, &STOCK_HOME_SIG) <= STOCK_HOME_MAX_ERROR)
+                    .unwrap_or(false);
+                if !(stock_idle || is_uniform(&current)) {
                     tokio::time::sleep(VENDOR_POLL).await;
                     continue;
                 }
-                // Stock UI went quiet: take the screen back.
-                vendor_sample = None;
-                vendor_last_change = None;
-            } else {
-                vendor_sample = None;
-                vendor_last_change = None;
             }
 
             let view = DashboardView {
@@ -509,5 +562,21 @@ mod tests {
         // an all-black frame differs from the dashboard in most pixels
         let black = vec![0u8; FB_BYTES];
         assert!(pixel_diff(&frame, &black) > FOREIGN_PIXEL_THRESHOLD);
+    }
+
+    #[test]
+    fn dashboard_does_not_look_like_the_stock_idle_page() {
+        let frame = to_rgb565(&render(&view(DisplayState::Recording)));
+        let sig = frame_signature(&frame).unwrap();
+        assert!(sig_error(&sig, &STOCK_HOME_SIG) > STOCK_HOME_MAX_ERROR);
+        assert_eq!(sig_error(&STOCK_HOME_SIG, &STOCK_HOME_SIG), 0);
+    }
+
+    #[test]
+    fn uniform_frame_is_detected() {
+        assert!(is_uniform(&vec![0u8; FB_BYTES]));
+        assert!(!is_uniform(&to_rgb565(&render(&view(
+            DisplayState::Recording
+        )))));
     }
 }
