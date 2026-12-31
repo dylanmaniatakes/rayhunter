@@ -28,6 +28,16 @@ pub struct BatteryState {
     is_plugged_in: bool,
 }
 
+impl BatteryState {
+    pub fn level(&self) -> u8 {
+        self.level
+    }
+
+    pub fn is_plugged_in(&self) -> bool {
+        self.is_plugged_in
+    }
+}
+
 async fn is_plugged_in_from_file(path: &Path) -> Result<bool, RayhunterError> {
     match tokio::fs::read_to_string(path)
         .await
