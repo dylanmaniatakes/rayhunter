@@ -7,63 +7,47 @@
 //! (`state` 1 = on, 0 = off; the file's two `Basic_*` blocks only select the
 //! 2.4 GHz / 5 GHz band settings, not whether WiFi is on).
 
-use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use log::{info, warn};
 use tokio::process::Command;
 
-/// How long the dashboard shows the WiFi on/off confirmation.
-/// The Menu button also opens the stock Qt menu, which covers the dashboard
-/// until the user dismisses it, so keep the notice around long enough to be
-/// seen after the stock page goes away.
-const TOGGLE_NOTICE: Duration = Duration::from_secs(20);
-
-static LAST_TOGGLE: OnceLock<Mutex<Option<(bool, Instant)>>> = OnceLock::new();
-
-/// Remember the last toggle so the on-device display can confirm it.
-fn remember_toggle(enabled: bool) {
-    let lock = LAST_TOGGLE.get_or_init(|| Mutex::new(None));
-    if let Ok(mut guard) = lock.lock() {
-        *guard = Some((enabled, Instant::now()));
-    }
-}
-
-/// The most recent WiFi toggle if it happened within the notice window:
-/// `Some(enabled)` with `enabled == true` meaning the radio was turned on.
-pub fn latest_toggle_notice() -> Option<bool> {
-    let lock = LAST_TOGGLE.get_or_init(|| Mutex::new(None));
-    let guard = lock.lock().ok()?;
-    let (enabled, at) = (*guard)?;
-    if at.elapsed() <= TOGGLE_NOTICE {
-        Some(enabled)
-    } else {
-        None
-    }
-}
-
 /// Config file read by the vendor's WiFi daemon on the Orbic.
 pub const WLAN_CONF_PATH: &str = "/usrdata/data/usr/wlan/wlan_conf_6174.xml";
+
+const FEATURE_STATE_MARKER: &str = "<wlan><Feature><state>";
+
+/// Read `<wlan><Feature><state>` from `xml` (`true` = radio enabled).
+pub fn feature_state(xml: &str) -> Option<bool> {
+    let start = xml.find(FEATURE_STATE_MARKER)? + FEATURE_STATE_MARKER.len();
+    let rest = &xml[start..];
+    let end = rest.find("</state>")?;
+    match rest[..end].trim() {
+        "1" => Some(true),
+        "0" => Some(false),
+        _ => None,
+    }
+}
+
+/// Current WiFi radio state from the vendor config file.
+pub async fn wifi_radio_state(path: &str) -> Option<bool> {
+    let xml = tokio::fs::read_to_string(path).await.ok()?;
+    feature_state(&xml)
+}
 
 /// Flip `<wlan><Feature><state>0|1</state>` in `xml`.
 ///
 /// Returns the edited XML and the new state (`true` = radio enabled), or
 /// `None` if the feature block is missing or malformed.
 pub fn toggle_feature_state(xml: &str) -> Option<(String, bool)> {
-    const MARKER: &str = "<wlan><Feature><state>";
-    let start = xml.find(MARKER)? + MARKER.len();
-    let rest = &xml[start..];
-    let end = rest.find("</state>")?;
-    let (new, enabled) = match rest[..end].trim() {
-        "1" => ("0", false),
-        "0" => ("1", true),
-        _ => return None,
-    };
+    let enabled = feature_state(xml)?;
+    let start = xml.find(FEATURE_STATE_MARKER)? + FEATURE_STATE_MARKER.len();
+    let end = xml[start..].find("</state>")?;
     let mut out = String::with_capacity(xml.len());
     out.push_str(&xml[..start]);
-    out.push_str(new);
+    out.push_str(if enabled { "0" } else { "1" });
     out.push_str(&xml[start + end..]);
-    Some((out, enabled))
+    Some((out, !enabled))
 }
 
 /// Toggle the WiFi radio by rewriting the config and restarting `wland`.
@@ -100,7 +84,6 @@ pub async fn toggle_wifi_radio(path: &str) -> Result<bool, String> {
     } else {
         warn!("could not signal wland to restart; config now enabled={enabled}");
     }
-    remember_toggle(enabled);
     Ok(enabled)
 }
 
@@ -126,5 +109,18 @@ mod tests {
     #[test]
     fn rejects_missing_block() {
         assert!(toggle_feature_state("<wlan><Basic_0><state>0</state></Basic_0></wlan>").is_none());
+    }
+
+    #[test]
+    fn reads_feature_state() {
+        assert_eq!(feature_state(SAMPLE), Some(true));
+        assert_eq!(
+            feature_state("<wlan><Feature><state>0</state></Feature></wlan>"),
+            Some(false)
+        );
+        assert_eq!(
+            feature_state("<wlan><Basic_0><state>1</state></Basic_0></wlan>"),
+            None
+        );
     }
 }

@@ -23,7 +23,6 @@ use crate::config::{self, UiLevel};
 use crate::display::DisplayState;
 use crate::display::font8x8::FONT8X8;
 use crate::display::generic_framebuffer::{self, GenericFramebuffer};
-use crate::stats::DiskStats;
 
 pub const WIDTH: u32 = 128;
 pub const HEIGHT: u32 = 128;
@@ -132,14 +131,13 @@ pub struct DashboardView {
     pub warning_total: u32,
     pub warning_last_time: Option<DateTime<Local>>,
     pub battery: Option<(u8, bool)>,
-    pub free_mb: Option<u64>,
+    /// WiFi radio state from the vendor config: `Some(true)` = hotspot/radio
+    /// on, `Some(false)` = off, `None` = couldn't read it.
+    pub wifi_enabled: Option<bool>,
     pub now: DateTime<Local>,
     pub blink_on: bool,
     pub colorblind: bool,
     pub high_visibility: bool,
-    /// Brief confirmation after a Menu triple-press toggled the WiFi radio:
-    /// `Some(true)` = just enabled, `Some(false)` = just disabled.
-    pub wifi_notice: Option<bool>,
 }
 
 pub fn fmt_elapsed(d: Duration) -> String {
@@ -235,30 +233,30 @@ pub fn render(view: &DashboardView) -> Vec<Rgb> {
     };
     c.text(8, 86, &bat_text, bat_color, 1);
 
-    // Free storage.
-    let free = match view.free_mb {
-        Some(mb) => format!("FREE {}MB", mb),
-        None => "FREE --".to_string(),
-    };
-    c.text(8, 98, &free, body, 1);
-
-    // Bottom line: WiFi on/off confirmation right after a triple-press, else the clock.
-    match view.wifi_notice {
-        Some(enabled) => {
-            let (text, color) = if enabled {
-                ("WIFI ON", if hv { BLACK } else { GREEN })
+    // WiFi radio indicator (persistent): green/blue = on, yellow = off.
+    let (wifi_text, wifi_color) = match view.wifi_enabled {
+        Some(true) => (
+            "WIFI ON",
+            if hv {
+                BLACK
+            } else if view.colorblind {
+                BLUE
             } else {
-                ("WIFI OFF", if hv { BLACK } else { YELLOW })
-            };
-            c.text_centered(112, text, color, 1);
-        }
-        None => c.text_centered(
-            112,
-            &view.now.format("%H:%M:%S").to_string(),
-            if hv { BLACK } else { GREY },
-            1,
+                GREEN
+            },
         ),
-    }
+        Some(false) => ("WIFI OFF", if hv { BLACK } else { YELLOW }),
+        None => ("WIFI --", if hv { BLACK } else { GREY }),
+    };
+    c.text(8, 98, wifi_text, wifi_color, 1);
+
+    // Clock.
+    c.text_centered(
+        112,
+        &view.now.format("%H:%M:%S").to_string(),
+        if hv { BLACK } else { GREY },
+        1,
+    );
 
     // Blinking border while a warning is active.
     if sev.is_some() && view.blink_on {
@@ -413,7 +411,6 @@ pub fn update_ui(
 
     let colorblind = config.colorblind_mode;
     let high_visibility = display_level == UiLevel::HighVisibility;
-    let qmdl_path = config.qmdl_store_path.clone();
     let device = config.device.clone();
     let mut fb = fb;
     let mut ui_update_rx = ui_update_rx;
@@ -424,7 +421,6 @@ pub fn update_ui(
         let mut warning_total: u32 = 0;
         let mut warning_last_time: Option<DateTime<Local>> = None;
         let mut battery: Option<(u8, bool)> = None;
-        let mut free_mb: Option<u64> = None;
         let mut blink_on = true;
         let mut tick: u32 = 0;
         // RGB565 of the last frame we painted, to spot the stock UI drawing over us.
@@ -457,18 +453,17 @@ pub fn update_ui(
                 state = new_state;
             }
 
-            // Battery and storage change slowly: refresh them every 10 s.
+            // Battery changes slowly: refresh every 10 s.
             if tick % 10 == 0 {
                 battery = get_battery_status(&device)
                     .await
                     .ok()
                     .map(|b| (b.level(), b.is_plugged_in()));
-                free_mb = DiskStats::new(&qmdl_path)
-                    .ok()
-                    .and_then(|d| d.available_bytes)
-                    .map(|b| b / (1024 * 1024));
             }
             tick = tick.wrapping_add(1);
+
+            // WiFi radio state changes on Menu triple-press: cheap to read every tick.
+            let wifi_enabled = crate::wlan::wifi_radio_state(crate::wlan::WLAN_CONF_PATH).await;
 
             // Has the stock Qt UI drawn something substantial over our frame?
             let current = tokio::fs::read(FB_PATH).await.unwrap_or_default();
@@ -498,12 +493,11 @@ pub fn update_ui(
                 warning_total,
                 warning_last_time,
                 battery,
-                free_mb,
+                wifi_enabled,
                 now: Local::now(),
                 blink_on,
                 colorblind,
                 high_visibility,
-                wifi_notice: crate::wlan::latest_toggle_notice(),
             };
             let frame = render(&view);
             expected = Some(to_rgb565(&frame));
@@ -527,12 +521,11 @@ mod tests {
             warning_total: 2,
             warning_last_time: Some(now),
             battery: Some((75, true)),
-            free_mb: Some(1234),
+            wifi_enabled: Some(true),
             now,
             blink_on: true,
             colorblind: false,
             high_visibility: false,
-            wifi_notice: None,
         }
     }
 
@@ -628,17 +621,17 @@ mod tests {
     }
 
     #[test]
-    fn wifi_notice_replaces_the_clock_line() {
+    fn wifi_indicator_shows_radio_state() {
         let mut v = view(DisplayState::Recording);
-        let clock_frame = render(&v);
-        v.wifi_notice = Some(false);
-        let off_frame = render(&v);
-        v.wifi_notice = Some(true);
         let on_frame = render(&v);
-        assert_ne!(clock_frame, off_frame);
-        assert_ne!(off_frame, on_frame);
-        // yellow "WIFI OFF" is drawn on the bottom line
+        assert!(on_frame.iter().any(|p| *p == GREEN));
+        v.wifi_enabled = Some(false);
+        let off_frame = render(&v);
+        assert_ne!(on_frame, off_frame);
         assert!(off_frame.iter().any(|p| *p == YELLOW));
+        v.wifi_enabled = None;
+        let unknown_frame = render(&v);
+        assert_ne!(off_frame, unknown_frame);
     }
 
     #[test]

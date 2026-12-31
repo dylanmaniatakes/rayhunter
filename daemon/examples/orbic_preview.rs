@@ -34,12 +34,11 @@ fn main() {
         warning_total: 0,
         warning_last_time: None,
         battery: Some((75, true)),
-        free_mb: Some(1234),
+        wifi_enabled: Some(true),
         now,
         blink_on: true,
         colorblind: false,
         high_visibility: false,
-        wifi_notice: None,
     };
 
     save(
