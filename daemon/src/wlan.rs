@@ -1,0 +1,90 @@
+//! Turning the Orbic RC400L WiFi radio (hotspot) on and off at runtime.
+//!
+//! The vendor's `wland` daemon reads `<wlan><Feature><state>` from
+//! `/usrdata/data/usr/wlan/wlan_conf_6174.xml` when it starts, and
+//! `cpe_daemon` respawns `wland` when it exits. Flipping that state and
+//! killing `wland` therefore powers the AP up or down without a reboot
+//! (`state` 1 = on, 0 = off; the file's two `Basic_*` blocks only select the
+//! 2.4 GHz / 5 GHz band settings, not whether WiFi is on).
+
+use log::{info, warn};
+use tokio::process::Command;
+
+/// Config file read by the vendor's WiFi daemon on the Orbic.
+pub const WLAN_CONF_PATH: &str = "/usrdata/data/usr/wlan/wlan_conf_6174.xml";
+
+/// Flip `<wlan><Feature><state>0|1</state>` in `xml`.
+///
+/// Returns the edited XML and the new state (`true` = radio enabled), or
+/// `None` if the feature block is missing or malformed.
+pub fn toggle_feature_state(xml: &str) -> Option<(String, bool)> {
+    const MARKER: &str = "<wlan><Feature><state>";
+    let start = xml.find(MARKER)? + MARKER.len();
+    let rest = &xml[start..];
+    let end = rest.find("</state>")?;
+    let (new, enabled) = match rest[..end].trim() {
+        "1" => ("0", false),
+        "0" => ("1", true),
+        _ => return None,
+    };
+    let mut out = String::with_capacity(xml.len());
+    out.push_str(&xml[..start]);
+    out.push_str(new);
+    out.push_str(&xml[start + end..]);
+    Some((out, enabled))
+}
+
+/// Toggle the WiFi radio by rewriting the config and restarting `wland`.
+/// Returns the new state (`true` = radio enabled).
+pub async fn toggle_wifi_radio(path: &str) -> Result<bool, String> {
+    let xml = tokio::fs::read_to_string(path)
+        .await
+        .map_err(|e| format!("read {path}: {e}"))?;
+    let (new_xml, enabled) =
+        toggle_feature_state(&xml).ok_or_else(|| format!("no <wlan><Feature><state> in {path}"))?;
+
+    let tmp = format!("{path}.tmp");
+    tokio::fs::write(&tmp, new_xml.as_bytes())
+        .await
+        .map_err(|e| format!("write {tmp}: {e}"))?;
+    tokio::fs::rename(&tmp, path)
+        .await
+        .map_err(|e| format!("rename {tmp}: {e}"))?;
+
+    // cpe_daemon respawns wland, which re-reads the config and starts/stops the AP.
+    match Command::new("killall").arg("wland").status().await {
+        Ok(status) if status.success() => {
+            info!("WiFi radio toggled: enabled={enabled}");
+        }
+        Ok(status) => {
+            warn!("killall wland exited with {status}; WiFi radio config now enabled={enabled}")
+        }
+        Err(e) => warn!("failed to run killall wland: {e} (config now enabled={enabled})"),
+    }
+    Ok(enabled)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE: &str = "<wlan><Feature><state>1</state><work_mode>3</work_mode></Feature>\
+<Basic_0><state>0</state></Basic_0><Basic_1><state>1</state></Basic_1></wlan>";
+
+    #[test]
+    fn toggles_feature_state_only() {
+        let (off, enabled) = toggle_feature_state(SAMPLE).unwrap();
+        assert!(!enabled);
+        assert!(off.contains("<wlan><Feature><state>0</state><work_mode>3</work_mode>"));
+        // band states untouched
+        assert!(off.contains("<Basic_1><state>1</state></Basic_1>"));
+        let (on, enabled) = toggle_feature_state(&off).unwrap();
+        assert!(enabled);
+        assert_eq!(on, SAMPLE);
+    }
+
+    #[test]
+    fn rejects_missing_block() {
+        assert!(toggle_feature_state("<wlan><Basic_0><state>0</state></Basic_0></wlan>").is_none());
+    }
+}
