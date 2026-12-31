@@ -7,6 +7,8 @@
 //! (`state` 1 = on, 0 = off; the file's two `Basic_*` blocks only select the
 //! 2.4 GHz / 5 GHz band settings, not whether WiFi is on).
 
+use std::time::Duration;
+
 use log::{info, warn};
 use tokio::process::Command;
 
@@ -52,14 +54,21 @@ pub async fn toggle_wifi_radio(path: &str) -> Result<bool, String> {
         .map_err(|e| format!("rename {tmp}: {e}"))?;
 
     // cpe_daemon respawns wland, which re-reads the config and starts/stops the AP.
-    match Command::new("killall").arg("wland").status().await {
-        Ok(status) if status.success() => {
-            info!("WiFi radio toggled: enabled={enabled}");
+    // If wland is mid-restart killall may not find it, so retry briefly.
+    let mut signalled = false;
+    for _ in 0..5 {
+        match Command::new("killall").arg("wland").status().await {
+            Ok(status) if status.success() => {
+                signalled = true;
+                break;
+            }
+            Ok(_) | Err(_) => tokio::time::sleep(Duration::from_millis(300)).await,
         }
-        Ok(status) => {
-            warn!("killall wland exited with {status}; WiFi radio config now enabled={enabled}")
-        }
-        Err(e) => warn!("failed to run killall wland: {e} (config now enabled={enabled})"),
+    }
+    if signalled {
+        info!("WiFi radio toggled: enabled={enabled}");
+    } else {
+        warn!("could not signal wland to restart; config now enabled={enabled}");
     }
     Ok(enabled)
 }
