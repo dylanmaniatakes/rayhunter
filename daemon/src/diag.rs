@@ -443,15 +443,25 @@ impl DiagTask {
                     .expect("Failed to send to notification channel");
             }
 
-            if max_type > self.max_type_seen {
-                self.max_type_seen = max_type;
-                if self.max_type_seen > EventType::Informational {
+            if max_type > EventType::Informational {
+                if max_type > self.max_type_seen {
+                    self.max_type_seen = max_type;
                     self.ui_update_sender
                         .send(display::DisplayState::WarningDetected {
                             event_type: self.max_type_seen,
                         })
                         .await
                         .expect("couldn't send ui update message: {}");
+                } else {
+                    // Same or lower severity than the session maximum: still
+                    // notify the display so it can count the event, but never
+                    // block the diag thread if the display hasn't drained the
+                    // last update yet.
+                    let _ =
+                        self.ui_update_sender
+                            .try_send(display::DisplayState::WarningDetected {
+                                event_type: self.max_type_seen,
+                            });
                 }
             }
         } else {

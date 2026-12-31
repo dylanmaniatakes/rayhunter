@@ -1,6 +1,6 @@
 use crate::config;
 use crate::display::DisplayState;
-use crate::display::generic_framebuffer::{self, Dimensions, GenericFramebuffer};
+use crate::display::generic_framebuffer::{Dimensions, GenericFramebuffer};
 use async_trait::async_trait;
 
 use tokio::sync::mpsc::Receiver;
@@ -10,7 +10,7 @@ use tokio_util::task::TaskTracker;
 const FB_PATH: &str = "/dev/fb0";
 
 #[derive(Copy, Clone, Default)]
-struct Framebuffer;
+pub(crate) struct Framebuffer;
 
 #[async_trait]
 impl GenericFramebuffer for Framebuffer {
@@ -41,7 +41,7 @@ pub fn update_ui(
     shutdown_token: CancellationToken,
     ui_update_rx: Receiver<DisplayState>,
 ) {
-    generic_framebuffer::update_ui(
+    crate::display::orbic_dashboard::update_ui(
         task_tracker,
         config,
         Framebuffer,

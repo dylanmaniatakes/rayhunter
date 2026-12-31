@@ -3,8 +3,10 @@ use serde::{Deserialize, Serialize};
 
 mod generic_framebuffer;
 
+pub mod font8x8;
 pub mod headless;
 pub mod orbic;
+pub mod orbic_dashboard;
 pub mod tmobile;
 pub mod tplink;
 pub mod tplink_framebuffer;
