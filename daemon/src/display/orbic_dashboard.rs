@@ -137,6 +137,9 @@ pub struct DashboardView {
     pub blink_on: bool,
     pub colorblind: bool,
     pub high_visibility: bool,
+    /// Brief confirmation after a Menu triple-press toggled the WiFi radio:
+    /// `Some(true)` = just enabled, `Some(false)` = just disabled.
+    pub wifi_notice: Option<bool>,
 }
 
 pub fn fmt_elapsed(d: Duration) -> String {
@@ -239,13 +242,23 @@ pub fn render(view: &DashboardView) -> Vec<Rgb> {
     };
     c.text(8, 98, &free, body, 1);
 
-    // Clock.
-    c.text_centered(
-        112,
-        &view.now.format("%H:%M:%S").to_string(),
-        if hv { BLACK } else { GREY },
-        1,
-    );
+    // Bottom line: WiFi on/off confirmation right after a triple-press, else the clock.
+    match view.wifi_notice {
+        Some(enabled) => {
+            let (text, color) = if enabled {
+                ("WIFI ON", if hv { BLACK } else { GREEN })
+            } else {
+                ("WIFI OFF", if hv { BLACK } else { YELLOW })
+            };
+            c.text_centered(112, text, color, 1);
+        }
+        None => c.text_centered(
+            112,
+            &view.now.format("%H:%M:%S").to_string(),
+            if hv { BLACK } else { GREY },
+            1,
+        ),
+    }
 
     // Blinking border while a warning is active.
     if sev.is_some() && view.blink_on {
@@ -490,6 +503,7 @@ pub fn update_ui(
                 blink_on,
                 colorblind,
                 high_visibility,
+                wifi_notice: crate::wlan::latest_toggle_notice(),
             };
             let frame = render(&view);
             expected = Some(to_rgb565(&frame));
@@ -518,6 +532,7 @@ mod tests {
             blink_on: true,
             colorblind: false,
             high_visibility: false,
+            wifi_notice: None,
         }
     }
 
@@ -610,6 +625,20 @@ mod tests {
             *b = 0;
         }
         assert!(header_overwritten(&page, &frame));
+    }
+
+    #[test]
+    fn wifi_notice_replaces_the_clock_line() {
+        let mut v = view(DisplayState::Recording);
+        let clock_frame = render(&v);
+        v.wifi_notice = Some(false);
+        let off_frame = render(&v);
+        v.wifi_notice = Some(true);
+        let on_frame = render(&v);
+        assert_ne!(clock_frame, off_frame);
+        assert_ne!(off_frame, on_frame);
+        // yellow "WIFI OFF" is drawn on the bottom line
+        assert!(off_frame.iter().any(|p| *p == YELLOW));
     }
 
     #[test]

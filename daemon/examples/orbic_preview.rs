@@ -39,6 +39,7 @@ fn main() {
         blink_on: true,
         colorblind: false,
         high_visibility: false,
+        wifi_notice: None,
     };
 
     save(

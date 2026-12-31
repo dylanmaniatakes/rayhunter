@@ -7,8 +7,37 @@
 //! (`state` 1 = on, 0 = off; the file's two `Basic_*` blocks only select the
 //! 2.4 GHz / 5 GHz band settings, not whether WiFi is on).
 
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
 use log::{info, warn};
 use tokio::process::Command;
+
+/// How long the dashboard shows the WiFi on/off confirmation.
+const TOGGLE_NOTICE: Duration = Duration::from_secs(5);
+
+static LAST_TOGGLE: OnceLock<Mutex<Option<(bool, Instant)>>> = OnceLock::new();
+
+/// Remember the last toggle so the on-device display can confirm it.
+fn remember_toggle(enabled: bool) {
+    let lock = LAST_TOGGLE.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = lock.lock() {
+        *guard = Some((enabled, Instant::now()));
+    }
+}
+
+/// The most recent WiFi toggle if it happened within the notice window:
+/// `Some(enabled)` with `enabled == true` meaning the radio was turned on.
+pub fn latest_toggle_notice() -> Option<bool> {
+    let lock = LAST_TOGGLE.get_or_init(|| Mutex::new(None));
+    let guard = lock.lock().ok()?;
+    let (enabled, at) = (*guard)?;
+    if at.elapsed() <= TOGGLE_NOTICE {
+        Some(enabled)
+    } else {
+        None
+    }
+}
 
 /// Config file read by the vendor's WiFi daemon on the Orbic.
 pub const WLAN_CONF_PATH: &str = "/usrdata/data/usr/wlan/wlan_conf_6174.xml";
@@ -52,15 +81,23 @@ pub async fn toggle_wifi_radio(path: &str) -> Result<bool, String> {
         .map_err(|e| format!("rename {tmp}: {e}"))?;
 
     // cpe_daemon respawns wland, which re-reads the config and starts/stops the AP.
-    match Command::new("killall").arg("wland").status().await {
-        Ok(status) if status.success() => {
-            info!("WiFi radio toggled: enabled={enabled}");
+    // If wland is mid-restart killall may not find it, so retry briefly.
+    let mut signalled = false;
+    for _ in 0..5 {
+        match Command::new("killall").arg("wland").status().await {
+            Ok(status) if status.success() => {
+                signalled = true;
+                break;
+            }
+            Ok(_) | Err(_) => tokio::time::sleep(Duration::from_millis(300)).await,
         }
-        Ok(status) => {
-            warn!("killall wland exited with {status}; WiFi radio config now enabled={enabled}")
-        }
-        Err(e) => warn!("failed to run killall wland: {e} (config now enabled={enabled})"),
     }
+    if signalled {
+        info!("WiFi radio toggled: enabled={enabled}");
+    } else {
+        warn!("could not signal wland to restart; config now enabled={enabled}");
+    }
+    remember_toggle(enabled);
     Ok(enabled)
 }
 
