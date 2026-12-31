@@ -260,6 +260,43 @@ pub fn render(view: &DashboardView) -> Vec<Rgb> {
     c.into_pixels()
 }
 
+/// The Orbic also runs the stock Qt UI (`qt_daemon`) on the same framebuffer.
+/// It redraws only on events (menu button, status changes) — so before
+/// painting we read the framebuffer back and, when the stock UI has drawn
+/// something large over our frame, leave the screen to it until it goes quiet
+/// again. A status-bar overlay only touches a few hundred pixels and is
+/// ignored so the dashboard does not blink.
+const FB_PATH: &str = "/dev/fb0";
+const FB_BYTES: usize = (WIDTH * HEIGHT * 2) as usize;
+/// Pixel diff above which the frame on screen is not ours (the stock UI's
+/// status bar alone is ~540 pixels; a stock menu/dialog is thousands).
+const FOREIGN_PIXEL_THRESHOLD: usize = 1200;
+/// How long the stock UI must leave the screen unchanged before we take it back.
+const VENDOR_QUIET: Duration = Duration::from_millis(2500);
+/// Poll interval while the stock UI owns the screen.
+const VENDOR_POLL: Duration = Duration::from_millis(250);
+
+/// Pack pixels the same way `display::orbic::Framebuffer` writes them, so we
+/// can compare what we painted against what is on the screen.
+pub fn to_rgb565(pixels: &[Rgb]) -> Vec<u8> {
+    let mut raw = Vec::with_capacity(pixels.len() * 2);
+    for (r, g, b) in pixels {
+        let mut rgb565: u16 = (*r as u16 & 0b11111000) << 8;
+        rgb565 |= (*g as u16 & 0b11111100) << 3;
+        rgb565 |= (*b as u16) >> 3;
+        raw.extend(rgb565.to_le_bytes());
+    }
+    raw
+}
+
+/// Number of pixels that differ between two RGB565 frames.
+pub fn pixel_diff(a: &[u8], b: &[u8]) -> usize {
+    a.chunks_exact(2)
+        .zip(b.chunks_exact(2))
+        .filter(|(x, y)| x != y)
+        .count()
+}
+
 /// Spawn the Orbic dashboard task.
 ///
 /// Invisible/Demo/EffLogo/TransFlag keep their existing behaviour (they are
@@ -298,6 +335,10 @@ pub fn update_ui(
         let mut free_mb: Option<u64> = None;
         let mut blink_on = true;
         let mut tick: u32 = 0;
+        // RGB565 of the last frame we painted, to spot the stock UI drawing over us.
+        let mut expected: Option<Vec<u8>> = None;
+        let mut vendor_sample: Option<Vec<u8>> = None;
+        let mut vendor_last_change: Option<Instant> = None;
 
         loop {
             if shutdown_token.is_cancelled() {
@@ -339,6 +380,32 @@ pub fn update_ui(
             }
             tick = tick.wrapping_add(1);
 
+            // Has the stock Qt UI drawn something substantial over our frame?
+            let current = tokio::fs::read(FB_PATH).await.unwrap_or_default();
+            let foreign = expected.as_ref().is_some_and(|exp| {
+                current.len() == FB_BYTES
+                    && exp.len() == FB_BYTES
+                    && pixel_diff(&current, exp) > FOREIGN_PIXEL_THRESHOLD
+            });
+            if foreign {
+                // While the stock menu/dialog is animating it keeps repainting;
+                // silence for VENDOR_QUIET means the user is done with it.
+                if vendor_sample.as_deref() != Some(current.as_slice()) {
+                    vendor_sample = Some(current);
+                    vendor_last_change = Some(Instant::now());
+                }
+                if vendor_last_change.map(|t| t.elapsed()).unwrap_or_default() < VENDOR_QUIET {
+                    tokio::time::sleep(VENDOR_POLL).await;
+                    continue;
+                }
+                // Stock UI went quiet: take the screen back.
+                vendor_sample = None;
+                vendor_last_change = None;
+            } else {
+                vendor_sample = None;
+                vendor_last_change = None;
+            }
+
             let view = DashboardView {
                 state,
                 recording_elapsed: recording_started.map(|s| s.elapsed()),
@@ -351,7 +418,9 @@ pub fn update_ui(
                 colorblind,
                 high_visibility,
             };
-            fb.write_buffer(render(&view)).await;
+            let frame = render(&view);
+            expected = Some(to_rgb565(&frame));
+            fb.write_buffer(frame).await;
             blink_on = !blink_on;
             tokio::time::sleep(Duration::from_millis(1000)).await;
         }
@@ -429,5 +498,16 @@ mod tests {
     #[test]
     fn fmt_elapsed_formats_hms() {
         assert_eq!(fmt_elapsed(Duration::from_secs(3725)), "01:02:05");
+    }
+
+    #[test]
+    fn rgb565_round_trip_and_diff() {
+        let px = render(&view(DisplayState::Recording));
+        let frame = to_rgb565(&px);
+        assert_eq!(frame.len(), FB_BYTES);
+        assert_eq!(pixel_diff(&frame, &frame), 0);
+        // an all-black frame differs from the dashboard in most pixels
+        let black = vec![0u8; FB_BYTES];
+        assert!(pixel_diff(&frame, &black) > FOREIGN_PIXEL_THRESHOLD);
     }
 }
