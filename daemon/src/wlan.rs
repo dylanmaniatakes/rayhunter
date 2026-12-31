@@ -14,7 +14,10 @@ use log::{info, warn};
 use tokio::process::Command;
 
 /// How long the dashboard shows the WiFi on/off confirmation.
-const TOGGLE_NOTICE: Duration = Duration::from_secs(5);
+/// The Menu button also opens the stock Qt menu, which covers the dashboard
+/// until the user dismisses it, so keep the notice around long enough to be
+/// seen after the stock page goes away.
+const TOGGLE_NOTICE: Duration = Duration::from_secs(20);
 
 static LAST_TOGGLE: OnceLock<Mutex<Option<(bool, Instant)>>> = OnceLock::new();
 
