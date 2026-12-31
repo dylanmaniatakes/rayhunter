@@ -15,6 +15,7 @@ mod server;
 mod stats;
 mod update;
 mod webdav;
+mod wlan;
 
 use std::net::SocketAddr;
 use std::sync::Arc;

@@ -15,6 +15,7 @@ pub mod server;
 pub mod stats;
 pub mod update;
 pub mod webdav;
+pub mod wlan;
 
 #[cfg(feature = "apidocs")]
 use utoipa::OpenApi;
