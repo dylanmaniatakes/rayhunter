@@ -357,6 +357,25 @@ pub fn pixel_diff(a: &[u8], b: &[u8]) -> usize {
         .count()
 }
 
+/// Height of the dashboard header band (see `render`).
+const HEADER_ROWS: u32 = 20;
+
+/// True when the stock UI covered most of the header band.
+///
+/// Full-screen stock pages (the menu dialogs, the "NO SIM CARD / Retrieving
+/// data usage info" idle page) wipe our header. Smaller transparent overlays
+/// — the status bar, or the post-boot "NO SIM CARD" notice that is drawn
+/// transparently over whatever is on screen — leave the header intact and
+/// must not stop the dashboard from repainting.
+pub fn header_overwritten(current: &[u8], expected: &[u8]) -> bool {
+    let bytes = (HEADER_ROWS * WIDTH * 2) as usize;
+    if current.len() < bytes || expected.len() < bytes {
+        return false;
+    }
+    let changed = pixel_diff(&current[..bytes], &expected[..bytes]);
+    changed * 2 > (HEADER_ROWS * WIDTH) as usize
+}
+
 /// Spawn the Orbic dashboard task.
 ///
 /// Invisible/Demo/EffLogo/TransFlag keep their existing behaviour (they are
@@ -444,6 +463,7 @@ pub fn update_ui(
                 current.len() == FB_BYTES
                     && exp.len() == FB_BYTES
                     && pixel_diff(&current, exp) > FOREIGN_PIXEL_THRESHOLD
+                    && header_overwritten(&current, exp)
             });
             if foreign {
                 // The stock Qt UI drew over us. Leave menu/dialog pages alone,
@@ -570,6 +590,26 @@ mod tests {
         let sig = frame_signature(&frame).unwrap();
         assert!(sig_error(&sig, &STOCK_HOME_SIG) > STOCK_HOME_MAX_ERROR);
         assert_eq!(sig_error(&STOCK_HOME_SIG, &STOCK_HOME_SIG), 0);
+    }
+
+    #[test]
+    fn header_overwritten_detects_fullscreen_stock_pages() {
+        let frame = to_rgb565(&render(&view(DisplayState::Recording)));
+        let header_bytes = (HEADER_ROWS * WIDTH * 2) as usize;
+        // untouched: header intact
+        assert!(!header_overwritten(&frame, &frame));
+        // status-bar overlay: a handful of pixels changed in the header
+        let mut small = frame.clone();
+        for px in 0..100 {
+            small[px * 2] ^= 0xff;
+        }
+        assert!(!header_overwritten(&small, &frame));
+        // opaque stock page: whole header replaced
+        let mut page = frame.clone();
+        for b in page[..header_bytes].iter_mut() {
+            *b = 0;
+        }
+        assert!(header_overwritten(&page, &frame));
     }
 
     #[test]
