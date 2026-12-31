@@ -104,7 +104,7 @@ impl Canvas {
             for (row, bits) in glyph.iter().enumerate() {
                 for col in 0..8 {
                     if (bits >> col) & 1 == 1 {
-                        self.fill_rect(gx + col as i32 * s, y + row as i32 * s, s, s, color);
+                        self.fill_rect(gx + col * s, y + row as i32 * s, s, s, color);
                     }
                 }
             }
@@ -333,7 +333,8 @@ pub fn sig_error(a: &[u8; 256], b: &[u8; 256]) -> u32 {
 
 /// True when every pixel is the same colour (screen off / cleared).
 fn is_uniform(frame: &[u8]) -> bool {
-    frame.chunks_exact(2).all(|p| p == &frame[0..2])
+    let first = [frame[0], frame[1]];
+    frame.as_chunks::<2>().0.iter().all(|p| *p == first)
 }
 
 /// Pack pixels the same way `display::orbic::Framebuffer` writes them, so we
@@ -351,10 +352,9 @@ pub fn to_rgb565(pixels: &[Rgb]) -> Vec<u8> {
 
 /// Number of pixels that differ between two RGB565 frames.
 pub fn pixel_diff(a: &[u8], b: &[u8]) -> usize {
-    a.chunks_exact(2)
-        .zip(b.chunks_exact(2))
-        .filter(|(x, y)| x != y)
-        .count()
+    let a = a.as_chunks::<2>().0;
+    let b = b.as_chunks::<2>().0;
+    a.iter().zip(b).filter(|(x, y)| x != y).count()
 }
 
 /// Height of the dashboard header band (see `render`).
@@ -445,7 +445,7 @@ pub fn update_ui(
             }
 
             // Battery and storage change slowly: refresh them every 10 s.
-            if tick % 10 == 0 {
+            if tick.is_multiple_of(10) {
                 battery = get_battery_status(&device)
                     .await
                     .ok()
